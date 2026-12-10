@@ -1,36 +1,25 @@
 """
-SiK telemetry radio configuration core: serial/AT-command layer and workflows.
-
-No GUI code here; both the CLI and the Tkinter GUI drive these functions.
+SiK telemetry radio core: serial / AT-command layer, pairing, link check, profiles.
+Used by sik_tool.py (the GUI).
 """
 from __future__ import annotations
 
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Iterable
 
-try:
-    import serial
-    from serial.tools import list_ports
-except ImportError:  # pragma: no cover
-    raise SystemExit("pyserial is required:  pip install pyserial")
+import serial
+from serial.tools import list_ports
 
-# --------------------------------------------------------------------------
-# Constants
-# --------------------------------------------------------------------------
 GUARD_TIME = 1.1            # seconds of silence before and after "+++"
 ENTER_RETRIES = 3           # "+++" attempts per baud rate
-# SiK factory default (57600) first, then 115200, then the other standard rates.
-DEFAULT_BAUDS = [57600, 115200, 9600, 19200, 38400, 230400]
+BAUDS = [57600, 115200, 9600, 19200, 38400, 230400]   # SiK default first
 
 # Registers that must be identical on both radios or they will never link.
 MUST_MATCH = ["S2", "S3", "S5", "S8", "S9", "S10", "S12", "S15"]
-READ_ONLY = {"S0"}          # FORMAT (EEPROM format version)
-
-# Commands that change radio state; suppressed in dry-run mode.
-WRITE_PREFIXES = ("ATS", "RTS", "AT&W", "RT&W", "ATZ", "RTZ", "AT&F", "RT&F")
+READ_ONLY = {"S0"}          # FORMAT
 
 # SERIAL_SPEED (S1) code -> baud
 SERIAL_SPEED_CODES = {1: 1200, 2: 2400, 4: 4800, 9: 9600, 19: 19200,
@@ -42,7 +31,7 @@ LogFn = Callable[[str], None]
 
 
 # --------------------------------------------------------------------------
-# Errors (each carries a human-readable, actionable message)
+# Errors: each carries a short title and an actionable message
 # --------------------------------------------------------------------------
 class SiKError(Exception):
     title = "Radio error"
@@ -73,7 +62,7 @@ class RemoteNotRespondingError(SiKError):
 
 
 class LinkMismatchError(SiKError):
-    title = "Link parameters differ"
+    title = "Link settings differ"
 
 
 # --------------------------------------------------------------------------
@@ -114,62 +103,28 @@ def resolve_key(token: str, params: dict[str, Param] | None = None) -> str:
     for p in (params or {}).values():
         if p.name == t:
             return p.key
-    raise SiKError(f"Unknown parameter '{token}'. Use a register (S3) or a name "
-                   f"read from the radio (NETID). Read the radio first to use names.")
+    raise SiKError(f"Unknown parameter '{token}'. Read the radio first so names like NETID are known.")
 
 
-def parse_assignments(tokens: Iterable[str]) -> dict[str, int]:
-    """'S3=25' / 'NETID=25' -> {'S3': 25} / {'NETID': 25}; names resolved once the radio is read."""
-    out = {}
-    for tok in tokens:
-        if "=" not in tok:
-            raise SiKError(f"Bad assignment '{tok}' (expected e.g. S3=25 or NETID=25)")
-        k, v = tok.split("=", 1)
-        k = k.strip().upper()
-        k = f"S{k}" if k.isdigit() else k
-        try:
-            out[k] = int(v)
-        except ValueError:
-            raise SiKError(f"Value for {k} must be an integer, got '{v}'")
-    return out
-
-
-def format_table(params: dict[str, Param], other: dict[str, Param] | None = None,
-                 headers=("Radio A", "Radio B"), highlight: Iterable[str] = ()) -> str:
-    hl = set(highlight)
-    rows = []
-    for k in sort_keys(list(params) + list(other or {})):
-        p = params.get(k) or (other or {}).get(k)
-        a = params.get(k)
-        row = f"  {k:<4} {p.name:<14} {('' if a is None else a.value):>8}"
-        if other is not None:
-            b = other.get(k)
-            bv = "" if b is None else b.value
-            diff = a is None or b is None or a.value != b.value
-            mark = ("  <-- differs" if diff else "") + ("  (must match)" if k in hl else "")
-            row += f" {bv:>8}{mark}"
-        rows.append(row)
-    head = f"  {'Reg':<4} {'Name':<14} {headers[0]:>8}"
-    if other is not None:
-        head += f" {headers[1]:>8}"
-    return "\n".join([head] + rows)
+def format_table(a: dict[str, Param], b: dict[str, Param], headers=("A", "B")) -> str:
+    rows = [f"  {'Reg':<4} {'Name':<14} {headers[0]:>8} {headers[1]:>8}"]
+    for k in sort_keys(list(a) + list(b)):
+        p = a.get(k) or b.get(k)
+        av = a[k].value if k in a else ""
+        bv = b[k].value if k in b else ""
+        mark = "  <-- differs" if av != bv else ""
+        rows.append(f"  {k:<4} {p.name:<14} {av:>8} {bv:>8}{mark}")
+    return "\n".join(rows)
 
 
 # --------------------------------------------------------------------------
 # Ports
 # --------------------------------------------------------------------------
-def list_serial_ports(sim: bool = False) -> list[tuple[str, str]]:
-    ports = [(p.device, p.description or "") for p in sorted(list_ports.comports(), key=lambda p: p.device)]
-    if sim:
-        from sik_sim import SIM_PORTS
-        ports += [(name, desc) for name, desc in SIM_PORTS.items()]
-    return ports
+def list_serial_ports() -> list[tuple[str, str]]:
+    return [(p.device, p.description or "") for p in sorted(list_ports.comports(), key=lambda p: p.device)]
 
 
-def open_serial(port: str, baud: int, sim: bool = False):
-    if sim and port.upper().startswith("SIM"):
-        from sik_sim import SimSerial
-        return SimSerial(port.upper(), baud)
+def open_serial(port: str, baud: int):
     try:
         return serial.Serial(port, baud, timeout=0.05, write_timeout=2)
     except serial.SerialException as e:
@@ -177,12 +132,11 @@ def open_serial(port: str, baud: int, sim: bool = False):
         low = msg.lower()
         if any(s in low for s in ("permission", "access is denied", "busy", "errno 16")):
             raise PortBusyError(
-                f"{port} is busy or access was denied. Close Mission Planner, QGroundControl, "
-                f"MAVProxy, a serial terminal, or another copy of this tool that has it open, "
-                f"then retry.\n({msg})")
+                f"{port} is in use by another program. Close Mission Planner, QGroundControl, "
+                f"MAVProxy or any serial terminal using it, then try again.")
         if any(s in low for s in ("filenotfound", "cannot find", "no such file")):
             raise PortNotFoundError(
-                f"{port} does not exist. Check the USB cable / FTDI driver and refresh the port list.\n({msg})")
+                f"{port} is not connected. Check the USB cable, then click Refresh.")
         raise SiKError(f"Could not open {port}: {msg}")
 
 
@@ -190,29 +144,19 @@ def open_serial(port: str, baud: int, sim: bool = False):
 # Radio
 # --------------------------------------------------------------------------
 class SiKRadio:
-    def __init__(self, port: str, log: LogFn = print, dry_run: bool = False,
-                 sim: bool = False, label: str = "A", verbose: bool = False):
+    def __init__(self, port: str, label: str, log: LogFn):
         self.port = port
         self.label = label
-        self.dry_run = dry_run
-        self.sim = sim
         self._log = log
-        self.verbose = verbose
         self.ser = None
         self.baud: int | None = None
         self.in_cmd = False
         self.version = ""
         self.params: dict[str, Param] = {}
 
-    # -- logging --
     def log(self, msg: str):
         self._log(f"[{self.label}] {msg}")
 
-    def debug(self, msg: str):
-        if self.verbose:
-            self._log(f"[{self.label}]   . {msg}")
-
-    # -- context manager --
     def __enter__(self):
         return self
 
@@ -252,65 +196,53 @@ class SiKRadio:
         return bytes(buf)
 
     def _enter_command_mode(self) -> bool:
-        for attempt in range(1, ENTER_RETRIES + 1):
+        for _ in range(ENTER_RETRIES):
             self.ser.reset_input_buffer()          # flush stale data / MAVLink
-            time.sleep(GUARD_TIME)                 # pre guard: silence
+            time.sleep(GUARD_TIME)                 # silence before
             self.ser.write(b"+++")                 # no line ending
             self.ser.flush()
-            time.sleep(GUARD_TIME)                 # post guard: silence
+            time.sleep(GUARD_TIME)                 # silence after
             data = self._read_quiet(timeout=1.0, quiet=0.3, until=b"OK\r\n")
-            self.debug(f"+++ attempt {attempt}: {data[-60:]!r}")
             if b"OK\r\n" in data or data.rstrip().endswith(b"OK"):
                 self.in_cmd = True
                 return True
-            # Maybe the radio was already in command mode (then "+++" was just
-            # buffered as text). Clear the line and send a plain AT.
+            # The radio may already be in command mode: clear the line, send AT.
             self.ser.write(b"\r\nAT\r\n")
-            data = self._read_quiet(timeout=0.8, quiet=0.25, until=b"OK\r\n")
-            self.debug(f"AT probe: {data[-60:]!r}")
-            if b"OK\r\n" in data:
+            if b"OK\r\n" in self._read_quiet(timeout=0.8, quiet=0.25, until=b"OK\r\n"):
                 self.in_cmd = True
                 return True
         return False
 
-    def connect(self, bauds: Iterable[int] | None = None) -> int:
-        bauds = list(dict.fromkeys(bauds or DEFAULT_BAUDS))
+    def connect(self, bauds: Iterable[int] = BAUDS) -> int:
+        bauds = list(dict.fromkeys(bauds))
         for baud in bauds:
             if self.ser is None:
-                self.ser = open_serial(self.port, baud, self.sim)  # may raise PortBusy
+                self.ser = open_serial(self.port, baud)
             else:
                 self.ser.baudrate = baud
             self.log(f"{self.port}: trying {baud} baud ...")
             if self._enter_command_mode():
                 self.baud = baud
-                self.log(f"command mode OK at {baud} baud")
+                self.log(f"connected at {baud} baud")
                 return baud
         self.close()
         raise NoResponseError(
-            f"No 'OK' from {self.port} at any baud rate ({', '.join(map(str, bauds))}), "
-            f"{ENTER_RETRIES} attempts each.\nCheck: radio powered (LED on), correct COM port, "
-            f"not an autopilot port, nothing else writing to the radio. If the radio was set "
-            f"to an unusual SERIAL_SPEED add it with --bauds.")
+            f"No answer from {self.port} at any baud rate.\nCheck that the radio is powered "
+            f"(LED on), this is the right COM port, and nothing else is sending data to it.")
 
     def command(self, cmd: str, timeout: float = 2.0, quiet: float = 0.3,
                 expect_ok: bool = False) -> list[str]:
-        if not self.in_cmd:
-            raise SiKError(f"{self.label}: not in command mode (call connect first)")
-        if self.dry_run and cmd.upper().startswith(WRITE_PREFIXES):
-            self.log(f"[dry-run] would send: {cmd}")
-            return ["OK"]
         self.ser.reset_input_buffer()
         self.ser.write(cmd.encode("ascii") + b"\r\n")
         data = self._read_quiet(timeout, quiet, until=b"OK\r\n" if expect_ok else None)
         lines = [l.strip() for l in data.decode("ascii", "replace").splitlines()]
         lines = [l for l in lines if l and l.upper() != cmd.upper()]   # drop echo
-        self.debug(f"{cmd} -> {lines}")
         if expect_ok:
             if "ERROR" in lines:
-                raise CommandError(f"Radio {self.label} answered ERROR to '{cmd}' "
-                                   f"(value out of range, unknown register, or read-only).")
+                raise CommandError(f"Radio {self.label} rejected '{cmd}' (value out of range "
+                                   f"or setting not supported).")
             if "OK" not in lines:
-                raise CommandError(f"Radio {self.label} gave no OK to '{cmd}' (got {lines!r}).")
+                raise CommandError(f"Radio {self.label} did not confirm '{cmd}'.")
         return lines
 
     # -- high level --
@@ -318,40 +250,29 @@ class SiKRadio:
         lines = self.command("ATI", timeout=1.5)
         self.version = lines[0] if lines else ""
         if not self.version:
-            raise CommandError(f"Radio {self.label} returned nothing for ATI.")
+            raise CommandError(f"Radio {self.label} returned no firmware version (ATI).")
         self.log(f"firmware: {self.version}")
         self.params = parse_params(self.command("ATI5", timeout=3.0, quiet=0.4))
         if not self.params:
-            raise CommandError(f"Radio {self.label} returned no parameters for ATI5.")
-        self.log(f"read {len(self.params)} parameters")
+            raise CommandError(f"Radio {self.label} returned no settings (ATI5).")
         return self.version, self.params
 
     def set_params(self, changes: dict[str, int]):
         for key in sort_keys(changes):
             if key in READ_ONLY:
-                raise CommandError(f"{key} is read-only and cannot be written.")
-            if self.params and key not in self.params:
-                raise CommandError(f"Radio {self.label} has no register {key} "
-                                   f"(firmware '{self.version}').")
-            old = self.params.get(key)
-            name = old.name if old else ""
-            self.log(f"set {key} {name}: {old.value if old else '?'} -> {changes[key]}")
+                raise CommandError(f"{key} is read-only.")
+            if key not in self.params:
+                raise CommandError(f"Radio {self.label} has no setting {key}.")
+            old = self.params[key]
+            self.log(f"{key} {old.name}: {old.value} -> {changes[key]}")
             self.command(f"AT{key}={changes[key]}", expect_ok=True)
-            if old and not self.dry_run:
-                old.value = changes[key]
+            old.value = changes[key]
 
-    def save(self):
-        self.log("saving to EEPROM (AT&W)")
+    def save_and_reboot(self):
+        self.log("saving (AT&W) and rebooting (ATZ)")
         self.command("AT&W", expect_ok=True)
-
-    def reboot(self):
-        self.log("rebooting (ATZ)")
         self.command("ATZ", timeout=0.5)
-        if not self.dry_run:
-            self.in_cmd = False
-            s1 = self.params.get("S1")
-            if s1 and s1.value in SERIAL_SPEED_CODES:
-                self.baud = SERIAL_SPEED_CODES[s1.value]
+        self.in_cmd = False
 
     def exit_command_mode(self):
         if self.in_cmd:
@@ -368,148 +289,107 @@ class SiKRadio:
 
 
 # --------------------------------------------------------------------------
-# Workflows
+# Workflows (each opens and closes its own ports)
 # --------------------------------------------------------------------------
-@dataclass
-class Options:
-    dry_run: bool = False
-    sim: bool = False
-    verbose: bool = False
-    bauds: list[int] = field(default_factory=lambda: list(DEFAULT_BAUDS))
-    log: LogFn = print
-
-    def radio(self, port: str, label: str) -> SiKRadio:
-        return SiKRadio(port, self.log, self.dry_run, self.sim, label, self.verbose)
-
-
-def _bauds_pref(opts: Options, first: int | None) -> list[int]:
-    return ([first] if first else []) + [b for b in opts.bauds if b != first]
-
-
-def read_radio(port: str, opts: Options, label: str = "A"):
-    with opts.radio(port, label) as r:
-        r.connect(opts.bauds)
+def read_radio(port: str, label: str, log: LogFn):
+    with SiKRadio(port, label, log) as r:
+        r.connect()
         r.read_info()
         return r.version, r.params, r.baud
 
 
-def write_radio(port: str, changes: dict[str, int], opts: Options, label: str = "A",
-                reboot: bool = True):
-    """Apply ATSn= changes, AT&W, and optionally ATZ. Returns (version, params-after)."""
-    with opts.radio(port, label) as r:
-        r.connect(opts.bauds)
+def write_radio(port: str, changes: dict[str, int], log: LogFn):
+    """ATSn= for each change, AT&W, ATZ. Returns (version, params-after)."""
+    with SiKRadio(port, "A", log) as r:
+        r.connect()
         r.read_info()
-        changes = {resolve_key(k, r.params): v for k, v in changes.items()}   # allow NETID=..
         changes = {k: v for k, v in changes.items() if r.params.get(k) is None or r.params[k].value != v}
         if not changes:
-            r.log("nothing to change; radio already has these values")
+            r.log("already set; nothing to change")
             return r.version, r.params
         r.set_params(changes)
-        r.save()
-        if reboot:
-            r.reboot()
-            if "S1" in changes and changes["S1"] in SERIAL_SPEED_CODES:
-                r.log(f"NOTE: serial speed is now {SERIAL_SPEED_CODES[changes['S1']]} baud")
-        else:
-            r.exit_command_mode()
+        r.save_and_reboot()
+        if "S1" in changes and changes["S1"] in SERIAL_SPEED_CODES:
+            r.log(f"note: serial speed is now {SERIAL_SPEED_CODES[changes['S1']]} baud")
         return r.version, r.params
 
 
-def pair(port_a: str, port_b: str, extra: Iterable[str], opts: Options, verify: bool = True,
-         settle: float = 4.0):
-    """Copy must-match + extra params from radio A to radio B, save, reboot, verify link."""
-    if port_a.upper() == port_b.upper():
-        raise SiKError("Radio A and radio B are on the same port; pick two different ports.")
+def pair(port_a: str, port_b: str, extra: Iterable[str], log: LogFn, settle: float = 4.0):
+    """Copy must-match + extra settings from A to B, save, reboot B, then check the link."""
+    if port_a == port_b:
+        raise SiKError("Radio A and radio B are the same port. Pick two different ports.")
     regs = list(dict.fromkeys(MUST_MATCH + [k for k in extra if k not in READ_ONLY]))
-    log = opts.log
-    log(f"== Pairing {port_a} (A, source) -> {port_b} (B) ==")
-    log(f"registers to copy: {', '.join(regs)}")
+    log(f"Pairing {port_a} (A) -> {port_b} (B); copying {', '.join(regs)}")
 
-    with opts.radio(port_a, "A") as a:
-        a.connect(opts.bauds)
+    with SiKRadio(port_a, "A", log) as a:
+        a.connect()
         a.read_info()
         a.exit_command_mode()
-    with opts.radio(port_b, "B") as b:
-        b.connect(opts.bauds)
+    with SiKRadio(port_b, "B", log) as b:
+        b.connect()
         b.read_info()
         if a.version.strip() != b.version.strip():
             raise FirmwareMismatchError(
-                f"Firmware differs:\n  A ({port_a}): {a.version}\n  B ({port_b}): {b.version}\n"
-                f"Flash both radios with the same SiK firmware/board build before pairing.")
-        log("firmware matches")
+                f"The radios run different firmware:\n  A: {a.version}\n  B: {b.version}\n"
+                f"Flash both with the same SiK firmware (e.g. in Mission Planner) before pairing.")
         missing = [k for k in regs if k not in a.params or k not in b.params]
         if missing:
-            raise CommandError(f"Register(s) {', '.join(missing)} not present on both radios.")
+            raise CommandError(f"Setting(s) {', '.join(missing)} not present on both radios.")
         changes = {k: a.params[k].value for k in regs if a.params[k].value != b.params[k].value}
-        log("before:\n" + format_table({k: a.params[k] for k in regs},
-                                         {k: b.params[k] for k in regs}, highlight=MUST_MATCH))
         if changes:
             b.set_params(changes)
-            b.save()
-            b.reboot()
+            b.save_and_reboot()
         else:
-            log("B already matches A on all selected registers; no writes needed")
+            log("[B] already matches A")
             b.exit_command_mode()
 
-    if not verify:
-        return None
-    if changes and not opts.dry_run:
-        log(f"waiting {settle:.0f}s for B to reboot and the link to sync ...")
+    if changes:
+        log(f"waiting {settle:.0f} s for B to reboot ...")
         time.sleep(settle)
-    return verify_link(port_a, regs, opts, first_baud=a.baud)
+    return check_link(port_a, regs, log, first_baud=a.baud)
 
 
-def verify_link(port_a: str, regs: Iterable[str] | None, opts: Options, attempts: int = 5,
-                delay: float = 3.0, first_baud: int | None = None):
-    """Enter command mode on A, query the remote with RTI5, compare. Returns (local, remote)."""
-    regs = list(regs or MUST_MATCH)
-    log = opts.log
-    log(f"== Verifying link via {port_a} (RTI5) ==")
-    with opts.radio(port_a, "A") as a:
-        a.connect(_bauds_pref(opts, first_baud))
+def check_link(port_a: str, regs: Iterable[str], log: LogFn, attempts: int = 5,
+               delay: float = 3.0, first_baud: int | None = None):
+    """Ask radio A for the remote radio's settings over the air (RTI5) and compare."""
+    regs = list(regs)
+    log(f"Checking link through {port_a} ...")
+    bauds = ([first_baud] if first_baud else []) + BAUDS
+    with SiKRadio(port_a, "A", log) as a:
+        a.connect(bauds)
         a.read_info()
         rver, remote = "", {}
         for i in range(1, attempts + 1):
             rver, remote = a.remote_info()
             if remote:
                 break
-            log(f"[A] no reply from remote (attempt {i}/{attempts})"
-                + (f"; retrying in {delay:.0f}s" if i < attempts else ""))
+            log(f"[A] no reply from the other radio ({i}/{attempts})")
             if i < attempts:
                 time.sleep(delay)
         if not remote:
             raise RemoteNotRespondingError(
-                f"Radio A got no answer to RTI5 after {attempts} attempts.\n"
-                f"Check: radio B powered and rebooted (solid green LED on both = linked), "
-                f"NETID / AIR_SPEED / frequencies / NUM_CHANNELS identical, antennas fitted, "
-                f"radios at least 1 m apart.")
-        log(f"remote firmware: {rver or '(unknown)'}")
-        log("local vs remote:\n" + format_table({k: a.params[k] for k in regs if k in a.params},
-                                                 {k: remote[k] for k in regs if k in remote},
-                                                 headers=("Local A", "Remote"), highlight=MUST_MATCH))
+                "Radio A cannot hear the other radio.\nCheck that it is powered and was rebooted, "
+                "both have the same NETID / AIR_SPEED / frequencies, antennas are fitted, and the "
+                "radios are at least 1 m apart.")
+        log("A vs remote:\n" + format_table({k: a.params[k] for k in regs if k in a.params},
+                                             {k: remote[k] for k in regs if k in remote},
+                                             headers=("A", "Remote")))
         bad = [k for k in regs if k not in remote or k not in a.params or a.params[k].value != remote[k].value]
         if rver and rver.strip() != a.version.strip():
             bad.append("firmware")
         if bad:
-            msg = f"Link is up but these differ between A and the remote: {', '.join(bad)}"
-            if opts.dry_run:
-                log(f"[dry-run] {msg} (expected: nothing was written)")
-            else:
-                raise LinkMismatchError(msg)
-        else:
-            log("LINK VERIFIED: remote matches A on all checked registers")
+            raise LinkMismatchError(f"Linked, but these differ between the radios: {', '.join(bad)}. "
+                                    f"Run Pair A → B to fix.")
+        log("LINK OK: both radios match")
         return a.params, remote
 
 
 # --------------------------------------------------------------------------
-# Profiles
+# Profiles (JSON)
 # --------------------------------------------------------------------------
-def save_profile(path: str, params: dict[str, Param], firmware: str = "",
-                 copy_extra: Iterable[str] = (), overrides: dict[str, int] | None = None):
-    overrides = overrides or {}
+def save_profile(path: str, params: dict[str, Param], firmware: str, copy_extra: Iterable[str],
+                 overrides: dict[str, int]):
     data = {
-        "tool": "sik_tool",
-        "format": 1,
         "firmware": firmware,
         "copy_extra": sort_keys(copy_extra),
         "params": {k: {"name": params[k].name if k in params else "",
@@ -521,22 +401,22 @@ def save_profile(path: str, params: dict[str, Param], firmware: str = "",
 
 
 def load_profile(path: str) -> dict:
-    """Returns {'firmware': str, 'copy_extra': [..], 'params': {key: int}, 'names': {key: str}}."""
+    """Returns {'firmware', 'copy_extra': [keys], 'params': {key: int}, 'names': {key: str}}."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+        params, names = {}, {}
+        for k, v in (data.get("params") or {}).items():
+            key = resolve_key(k) if re.fullmatch(r"[Ss]?\d+", k) else k.upper()
+            if isinstance(v, dict):
+                if v.get("value") is None:
+                    continue
+                params[key] = int(v["value"])
+                names[key] = v.get("name", "")
+            else:
+                params[key] = int(v)
+        return {"firmware": data.get("firmware", ""),
+                "copy_extra": [resolve_key(k) for k in data.get("copy_extra", [])],
+                "params": params, "names": names}
+    except (OSError, ValueError, TypeError, AttributeError) as e:
         raise SiKError(f"Could not read profile {path}: {e}")
-    params, names = {}, {}
-    for k, v in (data.get("params") or {}).items():
-        key = resolve_key(k) if re.fullmatch(r"[Ss]?\d+", k) else k.upper()
-        if isinstance(v, dict):
-            if v.get("value") is None:
-                continue
-            params[key] = int(v["value"])
-            names[key] = v.get("name", "")
-        else:
-            params[key] = int(v)
-    return {"firmware": data.get("firmware", ""),
-            "copy_extra": [resolve_key(k) for k in data.get("copy_extra", [])],
-            "params": params, "names": names}
