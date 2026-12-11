@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import json  # noqa: E402
 
-from sik_core import (MUST_MATCH, READ_ONLY, Param, SiKError, check_link,  # noqa: E402
+from sik_core import (MUST_MATCH, READ_ONLY, Param, SiKError, check_link, copy_to_remote,  # noqa: E402
                       list_serial_ports, load_profile, pair, read_radio, resolve_key,
                       save_profile, sort_keys, write_radio)
 from sik_help import BUTTON_HELP, COLUMN_HELP, MUST_MATCH_NOTE, PARAM_HELP  # noqa: E402
@@ -89,7 +89,8 @@ class Tips:
         widget.bind("<ButtonPress>", self.hide, add="+")
 
 HINT = ("1. Pick ports and click Read radios.   2. Double-click a Radio A value, type, press Enter, "
-        "then Save to radio A.   3. Pair A → B copies A's settings to B and checks the link.")
+        "then Save to radio A.   3. Pair A → B (both on USB) or Copy to remote (other radio on the "
+        "drone, over the air) makes the radios match.")
 
 
 class App:
@@ -134,7 +135,8 @@ class App:
         bar = ttk.Frame(self.root, padding=(8, 4))
         bar.pack(fill="x")
         for text, fn in [("Read radios", self.read), ("Save to radio A", self.write_a),
-                         ("Pair A → B", self.pair), ("Check link", self.check)]:
+                         ("Pair A → B", self.pair), ("Copy to remote", self.copy_remote),
+                         ("Check link", self.check)]:
             self._btn(bar, text, fn).pack(side="left", padx=(0, 4))
         for text, fn in [("Save profile…", self.save_profile), ("Load profile…", self.load_profile)]:
             self._btn(bar, text, fn).pack(side="right", padx=(4, 0))
@@ -145,7 +147,7 @@ class App:
         mid = ttk.Frame(self.root, padding=(8, 0))
         mid.pack(fill="both", expand=True)
         cols = ("reg", "name", "a", "b", "copy")
-        heads = ("Reg", "Setting", "Radio A  (double-click to change)", "Radio B", "Copy to B")
+        heads = ("Reg", "Setting", "Radio A  (double-click to change)", "Radio B / remote", "Copy to B")
         widths = (50, 150, 210, 90, 100)
         self.tree = ttk.Treeview(mid, columns=cols, show="headings", height=16)
         for c, t, w in zip(cols, heads, widths):
@@ -411,18 +413,43 @@ class App:
                                    f"to B on {pb}, reboot B, and check the link?"):
             return
 
+        self.run_bg("Pair A → B", lambda: pair(pa, pb, extra, self.log), self._show_remote)
+
+    def _show_remote(self, res):
+        local, remote = res
+        self.params_a, self.params_b = local, remote
+        self.refresh_table()
+
+    def copy_remote(self):
+        try:
+            pa = self._port(self.port_a, "A")
+        except SiKError as e:
+            return messagebox.showerror(e.title, str(e))
+        extra = sort_keys(self.extra)
+        changes = dict(self.pending)
+        lines = [f"Through radio A on {pa}, over the air:", "",
+                 f"• The remote radio gets A's {', '.join(MUST_MATCH + extra)}"]
+        if changes:
+            lines.append("• Your changes go to both radios: " +
+                         ", ".join(f"{self.tree.set(k, 'name') or k}={v}" for k, v in sorted(
+                             changes.items(), key=lambda kv: int(kv[0][1:]))))
+        lines += ["• Both radios save and reboot, then the link is checked", "",
+                  "The two radios must be linked now (same NETID etc.). Continue?"]
+        if not messagebox.askyesno("Copy to remote", "\n".join(lines)):
+            return
+
         def done(res):
-            local, remote = res
-            self.params_a, self.params_b = local, remote
-            self.refresh_table()
-        self.run_bg("Pair A → B", lambda: pair(pa, pb, extra, self.log), done)
+            self.pending.clear()
+            self._show_remote(res)
+        self.run_bg("Copy to remote", lambda: copy_to_remote(pa, changes, extra, self.log), done)
 
     def check(self):
         try:
             pa = self._port(self.port_a, "A")
         except SiKError as e:
             return messagebox.showerror(e.title, str(e))
-        self.run_bg("Check link", lambda: check_link(pa, MUST_MATCH + sort_keys(self.extra), self.log))
+        self.run_bg("Check link", lambda: check_link(pa, MUST_MATCH + sort_keys(self.extra), self.log),
+                    self._show_remote)
 
     def load_profile(self):
         path = filedialog.askopenfilename(filetypes=[("Radio profile", "*.json"), ("All files", "*.*")])

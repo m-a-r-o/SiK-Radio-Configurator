@@ -24,7 +24,13 @@ Plug the radios in by USB and close Mission Planner / QGroundControl first (they
    other. These settings are always copied because the radios won't link otherwise:
    AIR_SPEED, NETID, ECC, MIN_FREQ, MAX_FREQ, NUM_CHANNELS, LBT_RSSI, MAX_WINDOW.
    To copy others too (e.g. TXPOWER), double-click their **Copy to B** cell.
-4. **Check link** asks radio A for the other radio's settings over the air and compares them.
+4. **Copy to remote** does the same as Pair, but over the air, for a radio you can't plug in
+   (e.g. the one on the drone). Plug in only the ground radio as **Radio A**; the two radios must
+   already be linked. A sends its required settings to the remote radio, applies any yellow changes
+   to *both* radios, then reboots both and checks they find each other again. This is how to change
+   the NETID on both radios without unplugging the drone's radio.
+5. **Check link** asks radio A for the other radio's settings over the air and compares them.
+   The remote values appear in the **Radio B / remote** column.
 
 **Save profile / Load profile** stores settings in a JSON file so you can set up more radios the same way.
 

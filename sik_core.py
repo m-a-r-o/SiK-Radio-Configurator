@@ -238,10 +238,11 @@ class SiKRadio:
         lines = [l.strip() for l in data.decode("ascii", "replace").splitlines()]
         lines = [l for l in lines if l and l.upper() != cmd.upper()]   # drop echo
         if expect_ok:
-            if "ERROR" in lines:
+            # remote replies may carry a prefix such as "[1] OK"
+            if any(l == "ERROR" or l.endswith(" ERROR") for l in lines):
                 raise CommandError(f"Radio {self.label} rejected '{cmd}' (value out of range "
                                    f"or setting not supported).")
-            if "OK" not in lines:
+            if not any(l == "OK" or l.endswith(" OK") or l.endswith("]OK") for l in lines):
                 raise CommandError(f"Radio {self.label} did not confirm '{cmd}'.")
         return lines
 
@@ -286,6 +287,35 @@ class SiKRadio:
             lines = self.command("RTI", timeout=2.0, quiet=0.5)
             ver = lines[0] if lines else ""
         return ver, params
+
+    def query_remote(self, attempts: int = 5, delay: float = 3.0) -> tuple[str, dict[str, Param]]:
+        """remote_info() with retries; raises if the other radio never answers."""
+        for i in range(1, attempts + 1):
+            ver, params = self.remote_info()
+            if params:
+                return ver, params
+            self.log(f"no reply from the other radio ({i}/{attempts})")
+            if i < attempts:
+                time.sleep(delay)
+        raise RemoteNotRespondingError(
+            "Radio A cannot hear the other radio.\nCheck that it is powered, both have the same "
+            "NETID / AIR_SPEED / frequencies, antennas are fitted, and the radios are at least "
+            "1 m apart.")
+
+    def remote_command(self, cmd: str, retries: int = 3):
+        """Send an RT... command over the air and wait for the remote's OK.
+        Packets can drop on the air, so retry; setting a value twice is harmless."""
+        last = None
+        for _ in range(retries):
+            try:
+                return self.command(cmd, timeout=3.0, quiet=0.6, expect_ok=True)
+            except CommandError as e:
+                if "rejected" in str(e):
+                    raise CommandError(f"The remote radio rejected '{cmd}' (value out of range "
+                                       f"or setting not supported).")
+                last = e
+        raise RemoteNotRespondingError(f"The remote radio did not confirm '{cmd}' after {retries} "
+                                       f"tries. The link may be weak; move the radios closer.") from last
 
 
 # --------------------------------------------------------------------------
@@ -358,19 +388,7 @@ def check_link(port_a: str, regs: Iterable[str], log: LogFn, attempts: int = 5,
     with SiKRadio(port_a, "A", log) as a:
         a.connect(bauds)
         a.read_info()
-        rver, remote = "", {}
-        for i in range(1, attempts + 1):
-            rver, remote = a.remote_info()
-            if remote:
-                break
-            log(f"[A] no reply from the other radio ({i}/{attempts})")
-            if i < attempts:
-                time.sleep(delay)
-        if not remote:
-            raise RemoteNotRespondingError(
-                "Radio A cannot hear the other radio.\nCheck that it is powered and was rebooted, "
-                "both have the same NETID / AIR_SPEED / frequencies, antennas are fitted, and the "
-                "radios are at least 1 m apart.")
+        rver, remote = a.query_remote(attempts, delay)
         log("A vs remote:\n" + format_table({k: a.params[k] for k in regs if k in a.params},
                                              {k: remote[k] for k in regs if k in remote},
                                              headers=("A", "Remote")))
@@ -382,6 +400,60 @@ def check_link(port_a: str, regs: Iterable[str], log: LogFn, attempts: int = 5,
                                     f"Run Pair A → B to fix.")
         log("LINK OK: both radios match")
         return a.params, remote
+
+
+def copy_to_remote(port_a: str, local_changes: dict[str, int], extra: Iterable[str], log: LogFn,
+                   settle: float = 5.0):
+    """Over the air: give the linked remote radio A's required settings (plus extras), applying
+    any pending changes to both radios, then reboot both together and check the link.
+
+    Order keeps the radios safe: nothing changes until both have saved, so if any step fails
+    before the reboots, both keep running on their old settings."""
+    regs = list(dict.fromkeys(MUST_MATCH + [k for k in extra if k not in READ_ONLY]))
+    log(f"Copying to remote through {port_a}: {', '.join(regs)}")
+    with SiKRadio(port_a, "A", log) as a:
+        a.connect()
+        a.read_info()
+        rver, remote = a.query_remote()
+        if rver and rver.strip() != a.version.strip():
+            raise FirmwareMismatchError(
+                f"The radios run different firmware:\n  A: {a.version}\n  Remote: {rver}\n"
+                f"Flash both with the same SiK firmware before copying settings.")
+        desired = {k: p.value for k, p in a.params.items()}
+        desired.update(local_changes)
+        missing = [k for k in regs if k not in remote]
+        if missing:
+            raise CommandError(f"The remote radio has no setting(s) {', '.join(missing)}.")
+        remote_changes = {k: desired[k] for k in regs if remote[k].value != desired[k]}
+        local_changes = {k: v for k, v in local_changes.items()
+                         if k not in a.params or a.params[k].value != v}
+        if not remote_changes and not local_changes:
+            log("Both radios already have these settings; nothing to do.")
+            return a.params, remote
+
+        # 1. remote: set and save (takes effect only after its reboot)
+        for k in sort_keys(remote_changes):
+            log(f"[remote] {k} {remote[k].name}: {remote[k].value} -> {remote_changes[k]}")
+            a.remote_command(f"RT{k}={remote_changes[k]}")
+        if remote_changes:
+            log("[remote] saving (RT&W)")
+            a.remote_command("RT&W")
+        # 2. local: set and save
+        if local_changes:
+            a.set_params(local_changes)
+            a.log("saving (AT&W)")
+            a.command("AT&W", expect_ok=True)
+        # 3. reboot remote first (needs the link), then local
+        if remote_changes:
+            log("[remote] rebooting (RTZ)")
+            a.command("RTZ", timeout=1.0)
+        a.log("rebooting (ATZ)")
+        a.command("ATZ", timeout=0.5)
+        a.in_cmd = False
+
+    log(f"waiting {settle:.0f} s for both radios to reboot and find each other ...")
+    time.sleep(settle)
+    return check_link(port_a, regs, log)
 
 
 # --------------------------------------------------------------------------

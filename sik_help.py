@@ -72,17 +72,25 @@ COLUMN_HELP = {
     "reg": "Register number the radio uses for this setting (S0, S1 ...).",
     "name": "Setting name as reported by the radio. Hover a row for what it does.",
     "a": "Value on radio A. Double-click to change it, press Enter, then click 'Save to radio A'.",
-    "b": "Value on radio B (read-only here). Red rows differ between A and B.",
-    "copy": "Whether Pair A → B copies this setting to B. 'always' = required for the link. "
-            "Double-click 'yes'/'no' to choose for other settings.",
+    "b": "Value on radio B (read over USB), or on the remote radio after Check link / Copy to "
+         "remote (read over the air). Red rows differ from radio A.",
+    "copy": "Whether Pair A → B and Copy to remote copy this setting. 'always' = required for the "
+            "link. Double-click 'yes'/'no' to choose for other settings.",
 }
 
 BUTTON_HELP = {
     "Refresh": "Look again for plugged-in radios (COM ports).",
     "Read radios": "Connect to radio A (and B if selected) and show all their settings.",
-    "Save to radio A": "Write your changed values (yellow) to radio A, save them, and reboot it.",
+    "Save to radio A": "Write your changed values (yellow) to radio A only, save them, and reboot it. "
+                       "Changing a link setting such as NETID here will cut the link to the drone; "
+                       "use Copy to remote to change both radios together.",
     "Pair A → B": "Copy A's link settings (plus any marked 'yes') to B, reboot B, and check "
                   "the two radios can talk.",
+    "Copy to remote":
+        "For a radio you can't plug in (e.g. on the drone). Through radio A, over the air: gives the "
+        "remote A's link settings (plus any marked 'yes'), applies your yellow changes to BOTH radios, "
+        "then reboots both and checks they find each other. The radios must already be linked. "
+        "Use this to change NETID on both at once.",
     "Check link": "Ask radio A to fetch the other radio's settings over the air and compare them. "
                   "Tells you if they can hear each other and if anything differs.",
     "Save profile…": "Save A's settings (including unsaved changes) to a file, to reuse later.",
