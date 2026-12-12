@@ -121,7 +121,10 @@ def format_table(a: dict[str, Param], b: dict[str, Param], headers=("A", "B")) -
 # Ports
 # --------------------------------------------------------------------------
 def list_serial_ports() -> list[tuple[str, str]]:
-    return [(p.device, p.description or "") for p in sorted(list_ports.comports(), key=lambda p: p.device)]
+    # On Linux, comports() also lists built-in /dev/ttyS* placeholders with no hardware
+    # behind them (hwid "n/a"); hide them so the radio is the first port offered.
+    ports = [p for p in list_ports.comports() if p.hwid != "n/a"]
+    return [(p.device, p.description or "") for p in sorted(ports, key=lambda p: p.device)]
 
 
 def open_serial(port: str, baud: int):

@@ -21,8 +21,13 @@ from sik_core import (MUST_MATCH, READ_ONLY, Param, SiKError, check_link, copy_t
                       save_profile, sort_keys, write_radio)
 from sik_help import BUTTON_HELP, COLUMN_HELP, MUST_MATCH_NOTE, PARAM_HELP  # noqa: E402
 
-SETTINGS_FILE = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
-                             "SiK-Radio-Configurator", "settings.json")
+if sys.platform == "win32":
+    _CONFIG_DIR = os.environ.get("APPDATA") or os.path.expanduser("~")
+    UI_FONT, MONO_FONT = "Segoe UI", "Consolas"
+else:
+    _CONFIG_DIR = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    UI_FONT, MONO_FONT = "DejaVu Sans", "DejaVu Sans Mono"
+SETTINGS_FILE = os.path.join(_CONFIG_DIR, "SiK-Radio-Configurator", "settings.json")
 
 
 def load_settings() -> dict:
@@ -66,7 +71,7 @@ class Tips:
         self.win.wm_overrideredirect(True)
         self.win.attributes("-topmost", True)
         tk.Label(self.win, text=text, justify="left", wraplength=380, background="#ffffe6",
-                 relief="solid", borderwidth=1, padx=7, pady=5, font=("Segoe UI", 9)).pack()
+                 relief="solid", borderwidth=1, padx=7, pady=5, font=(UI_FONT, 9)).pack()
         self.win.update_idletasks()
         # keep the tip on screen
         w, h = self.win.winfo_width(), self.win.winfo_height()
@@ -174,8 +179,8 @@ class App:
         tips_cb = ttk.Checkbutton(bottom, text="Show tips", variable=self.show_tips, command=self._tips_toggled)
         tips_cb.pack(side="right")
         self.tips.attach(tips_cb, BUTTON_HELP["Show tips"])
-        ttk.Label(logf, textvariable=self.status, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        self.logw = ScrolledText(logf, height=10, font=("Consolas", 9), state="disabled")
+        ttk.Label(logf, textvariable=self.status, font=(UI_FONT, 10, "bold")).pack(anchor="w")
+        self.logw = ScrolledText(logf, height=10, font=(MONO_FONT, 9), state="disabled")
         self.logw.pack(fill="both", expand=True, pady=(4, 0))
         self.logw.tag_configure("err", foreground="#c00000")
         self.logw.tag_configure("ok", foreground="#007000")
