@@ -8,6 +8,12 @@ Download **SiK-Radio-Tool.exe** from the [latest release](../../releases/latest)
 No install needed. Windows may say the app is unrecognised (it isn't code-signed): click
 **More info → Run anyway**.
 
+**Linux** (Debian 12, Ubuntu 22.04, Raspberry Pi OS Bookworm, or newer): releases after v1.1.0 also
+have a `.deb` on the same page. Install it with
+`sudo apt install ./sik-radio-configurator_*_all.deb`, then open **SiK Radio Configurator** from the
+applications menu. If the radio's port can't be opened, run `sudo usermod -aG dialout $USER`, then log
+out and back in.
+
 Prefer Python? Clone the repo and double-click `SiK-Radio-Tool.cmd`. It installs `pyserial` on first run.
 
 ## Quick tutorial
@@ -54,6 +60,8 @@ already be linked.
 
 Run `build_exe.cmd`; the result is `dist\SiK-Radio-Tool.exe`. Pushing a tag like `v1.0.0` makes
 GitHub build it and attach it to a release.
+
+On Linux, `./build_deb.sh` builds the `.deb` into `dist/`. GitHub builds and attaches it the same way.
 
 ## Credits and license
 
