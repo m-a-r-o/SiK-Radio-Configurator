@@ -283,6 +283,25 @@ class SiKRadio:
             self.command("ATO", timeout=0.4)
             self.in_cmd = False
 
+    def discard(self):
+        """Reboot without saving. A radio keeps, and reports, values that were set but not saved."""
+        self.log("rebooting without saving, to undo the changes")
+        try:
+            self.command("ATZ", timeout=0.5)
+        except Exception:
+            pass                    # e.g. unplugged; the caller reports the original error
+        self.in_cmd = False
+
+    def apply(self, changes: dict[str, int]):
+        """Set, save and reboot; if a value is refused, nothing is kept. Always saves, because a
+        value that already reads back as wanted may never have been saved."""
+        try:
+            self.set_params(changes)
+        except Exception:
+            self.discard()
+            raise
+        self.save_and_reboot()
+
     def remote_info(self) -> tuple[str, dict[str, Param]]:
         params = parse_params(self.command("RTI5", timeout=4.0, quiet=0.6))
         ver = ""
@@ -322,6 +341,35 @@ class SiKRadio:
 
 
 # --------------------------------------------------------------------------
+# Different firmware versions
+# --------------------------------------------------------------------------
+def check_firmware(a_ver: str, a: dict[str, Param], other: str, o_ver: str, o: dict[str, Param],
+                   regs: Iterable[str], log: LogFn):
+    """Different firmware is only a warning, as long as each register to be copied is the same
+    setting on both radios. Raises before anything is written if one is not."""
+    def same(x: str, y: str) -> bool:       # OPPRESEND and OP_RESEND are one setting
+        return x.replace("_", "").replace("PP", "P") == y.replace("_", "").replace("PP", "P")
+
+    o_ver = o_ver.strip() or "unknown"
+    if a_ver.strip() != o_ver:
+        log(f"WARNING: the radios run different firmware  A: {a_ver}   {other}: {o_ver}")
+    missing = [k for k in regs if k not in a or k not in o]
+    if set(missing) & set(MUST_MATCH):      # every SiK radio has these, so a reply was cut short
+        raise CommandError(f"Setting(s) {', '.join(missing)} were not read from both radios. Nothing "
+                           f"was changed. Try again; if the link is weak, move the radios closer.")
+    if missing:
+        raise CommandError(f"Setting(s) {', '.join(missing)} are not on both radios. Nothing was "
+                           f"changed. Use Save to radio A for a setting only radio A has.")
+    clash = [f"{k} is {a[k].name} on A but {o[k].name} on {other}" for k in regs
+             if not same(a[k].name, o[k].name)]
+    if clash:
+        raise FirmwareMismatchError(
+            f"The radios run different firmware:\n  A: {a_ver}\n  {other}: {o_ver}\n"
+            f"and number their settings differently: {'; '.join(clash)}.\nNothing was changed. "
+            f"Flash both with the same SiK firmware first.")
+
+
+# --------------------------------------------------------------------------
 # Workflows (each opens and closes its own ports)
 # --------------------------------------------------------------------------
 def read_radio(port: str, label: str, log: LogFn):
@@ -337,11 +385,7 @@ def write_radio(port: str, changes: dict[str, int], log: LogFn):
         r.connect()
         r.read_info()
         changes = {k: v for k, v in changes.items() if r.params.get(k) is None or r.params[k].value != v}
-        if not changes:
-            r.log("already set; nothing to change")
-            return r.version, r.params
-        r.set_params(changes)
-        r.save_and_reboot()
+        r.apply(changes)
         if "S1" in changes and changes["S1"] in SERIAL_SPEED_CODES:
             r.log(f"note: serial speed is now {SERIAL_SPEED_CODES[changes['S1']]} baud")
         return r.version, r.params
@@ -361,24 +405,12 @@ def pair(port_a: str, port_b: str, extra: Iterable[str], log: LogFn, settle: flo
     with SiKRadio(port_b, "B", log) as b:
         b.connect()
         b.read_info()
-        if a.version.strip() != b.version.strip():
-            raise FirmwareMismatchError(
-                f"The radios run different firmware:\n  A: {a.version}\n  B: {b.version}\n"
-                f"Flash both with the same SiK firmware (e.g. in Mission Planner) before pairing.")
-        missing = [k for k in regs if k not in a.params or k not in b.params]
-        if missing:
-            raise CommandError(f"Setting(s) {', '.join(missing)} not present on both radios.")
+        check_firmware(a.version, a.params, "B", b.version, b.params, regs, log)
         changes = {k: a.params[k].value for k in regs if a.params[k].value != b.params[k].value}
-        if changes:
-            b.set_params(changes)
-            b.save_and_reboot()
-        else:
-            log("[B] already matches A")
-            b.exit_command_mode()
+        b.apply(changes)
 
-    if changes:
-        log(f"waiting {settle:.0f} s for B to reboot ...")
-        time.sleep(settle)
+    log(f"waiting {settle:.0f} s for B to reboot ...")
+    time.sleep(settle)
     return check_link(port_a, regs, log, first_baud=a.baud)
 
 
@@ -397,7 +429,7 @@ def check_link(port_a: str, regs: Iterable[str], log: LogFn, attempts: int = 5,
                                              headers=("A", "Remote")))
         bad = [k for k in regs if k not in remote or k not in a.params or a.params[k].value != remote[k].value]
         if rver and rver.strip() != a.version.strip():
-            bad.append("firmware")
+            log(f"WARNING: the radios run different firmware  A: {a.version}   Remote: {rver}")
         if bad:
             raise LinkMismatchError(f"Linked, but these differ between the radios: {', '.join(bad)}. "
                                     f"Run Pair A → B to fix.")
@@ -405,51 +437,69 @@ def check_link(port_a: str, regs: Iterable[str], log: LogFn, attempts: int = 5,
         return a.params, remote
 
 
+def _undo_both(a: SiKRadio, remote: dict[str, Param], settle: float) -> bool:
+    """Reboot both radios without saving. True if the remote is confirmed back on its old values."""
+    try:
+        a.command("RTZ", timeout=1.0)
+        time.sleep(1.0)                     # let it go out before A reboots
+        a.discard()
+        time.sleep(settle)
+        a.connect()
+        _, now = a.query_remote(attempts=3)
+        return all(k in now and now[k].value == p.value for k, p in remote.items())
+    except Exception:
+        return False
+
+
+def _with_advice(e: Exception, advice: str) -> SiKError:
+    return (type(e) if isinstance(e, SiKError) else SiKError)(f"{e}\n\n{advice}")
+
+
 def copy_to_remote(port_a: str, local_changes: dict[str, int], extra: Iterable[str], log: LogFn,
                    settle: float = 5.0):
     """Over the air: give the linked remote radio A's required settings (plus extras), applying
     any pending changes to both radios, then reboot both together and check the link.
 
-    Order keeps the radios safe: nothing changes until both have saved, so if any step fails
-    before the reboots, both keep running on their old settings."""
-    regs = list(dict.fromkeys(MUST_MATCH + [k for k in extra if k not in READ_ONLY]))
+    Order keeps the radios safe: neither saves until both have accepted every value (firmware
+    versions can differ in what they allow), and link settings change only at the reboots.
+    A failure before the first save is undone on both radios."""
+    regs = list(dict.fromkeys(MUST_MATCH + [k for k in [*extra, *local_changes] if k not in READ_ONLY]))
     log(f"Copying to remote through {port_a}: {', '.join(regs)}")
     with SiKRadio(port_a, "A", log) as a:
         a.connect()
         a.read_info()
         rver, remote = a.query_remote()
-        if rver and rver.strip() != a.version.strip():
-            raise FirmwareMismatchError(
-                f"The radios run different firmware:\n  A: {a.version}\n  Remote: {rver}\n"
-                f"Flash both with the same SiK firmware before copying settings.")
+        check_firmware(a.version, a.params, "Remote", rver, remote, regs, log)
         desired = {k: p.value for k, p in a.params.items()}
         desired.update(local_changes)
-        missing = [k for k in regs if k not in remote]
-        if missing:
-            raise CommandError(f"The remote radio has no setting(s) {', '.join(missing)}.")
         remote_changes = {k: desired[k] for k in regs if remote[k].value != desired[k]}
         local_changes = {k: v for k, v in local_changes.items()
                          if k not in a.params or a.params[k].value != v}
-        if not remote_changes and not local_changes:
-            log("Both radios already have these settings; nothing to do.")
-            return a.params, remote
-
-        # 1. remote: set and save (takes effect only after its reboot)
-        for k in sort_keys(remote_changes):
-            log(f"[remote] {k} {remote[k].name}: {remote[k].value} -> {remote_changes[k]}")
-            a.remote_command(f"RT{k}={remote_changes[k]}")
-        if remote_changes:
+        # 1. set the values on both; a refused one stops here, before either radio has saved
+        try:
+            for k in sort_keys(remote_changes):
+                log(f"[remote] {k} {remote[k].name}: {remote[k].value} -> {remote_changes[k]}")
+                a.remote_command(f"RT{k}={remote_changes[k]}")
+            a.set_params(local_changes)
+        except Exception as e:
+            log("[remote] rebooting without saving, to undo the changes")
+            raise _with_advice(e, "This attempt saved nothing; both radios are back on their old settings."
+                               if _undo_both(a, remote, settle) else
+                               "This attempt saved nothing, but the remote radio could not be confirmed back on "
+                               "its old settings. Power-cycle both radios before trying again.") from e
+        # 2. save both, even if nothing seems to differ: values set by an earlier attempt that
+        #    failed read back as if they were saved
+        try:
             log("[remote] saving (RT&W)")
             a.remote_command("RT&W")
-        # 2. local: set and save
-        if local_changes:
-            a.set_params(local_changes)
             a.log("saving (AT&W)")
             a.command("AT&W", expect_ok=True)
+        except Exception as e:
+            raise _with_advice(e, "One radio may have saved the new settings and the other not. Keep both "
+                               "powered and run Copy to remote again with the same settings.") from e
         # 3. reboot remote first (needs the link), then local
-        if remote_changes:
-            log("[remote] rebooting (RTZ)")
-            a.command("RTZ", timeout=1.0)
+        log("[remote] rebooting (RTZ)")
+        a.command("RTZ", timeout=1.0)
         a.log("rebooting (ATZ)")
         a.command("ATZ", timeout=0.5)
         a.in_cmd = False

@@ -217,7 +217,7 @@ class App:
         self.q.put(("log", msg))
 
     def _append(self, msg: str):
-        tag = "err" if msg.startswith("ERROR") else "ok" if "LINK OK" in msg or "connected" in msg else None
+        tag = "err" if msg.startswith(("ERROR", "WARNING")) else "ok" if "LINK OK" in msg or "connected" in msg else None
         self.logw.configure(state="normal")
         for line in msg.splitlines() or [""]:
             self.logw.insert("end", f"{time.strftime('%H:%M:%S')}  {line}\n", tag)
@@ -382,7 +382,7 @@ class App:
             (self.version_a, self.params_a, _), b = res
             self.params_b = b[1] if b else {}
             if b and b[0].strip() != self.version_a.strip():
-                self._append(f"ERROR: firmware differs  A: {self.version_a}   B: {b[0]}")
+                self._append(f"WARNING: the radios run different firmware  A: {self.version_a}   B: {b[0]}")
             self.refresh_table()
         self.run_bg("Read radios", job, done)
 

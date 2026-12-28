@@ -35,7 +35,7 @@ already be linked.
 
 6. Change any values on Radio A (step 3 above), then click **Copy to remote**. Over the air,
    the drone's radio gets A's link settings and your changes, then both radios reboot together.
-   If anything fails before the reboot, both keep their old settings, so you can't lose the link halfway.
+   If either radio refuses a value, neither saves anything and both go back to their old settings.
 7. The **Radio B / remote** column fills with the drone radio's values, read over the air.
 8. The log ends with **LINK OK** when both radios found each other on the new settings.
 
@@ -47,8 +47,10 @@ already be linked.
 - **Check link** tests the link at any time and shows the other radio's values.
 - **Save profile / Load profile** keep a set of settings in a file for setting up more radios.
 - **Hover** over any setting or button for an explanation; untick **Show tips** to hide them.
-- When something fails you get a plain message: port in use, radio not answering, firmware
-  mismatch, other radio not responding, or a value the radio rejected.
+- **Different firmware** on the two radios gives a warning in the log, and the settings are still
+  copied. It only stops if one radio lacks a setting or the two versions number it differently.
+- When something fails you get a plain message: port in use, radio not answering, incompatible
+  firmware, other radio not responding, or a value the radio rejected.
 
 ## Build the exe yourself
 

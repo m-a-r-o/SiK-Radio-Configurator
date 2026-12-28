@@ -75,7 +75,8 @@ COLUMN_HELP = {
     "b": "Value on radio B (read over USB), or on the remote radio after Check link / Copy to "
          "remote (read over the air). Red rows differ from radio A.",
     "copy": "Whether Pair A → B and Copy to remote copy this setting. 'always' = required for the "
-            "link. Double-click 'yes'/'no' to choose for other settings.",
+            "link. Double-click 'yes'/'no' to choose for other settings. Copy to remote also sends "
+            "your yellow changes, whatever this says.",
 }
 
 BUTTON_HELP = {
