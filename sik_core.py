@@ -29,6 +29,8 @@ PARAM_RE = re.compile(r"S(\d+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*(-?\d+)")
 
 LogFn = Callable[[str], None]
 
+_port_baud: dict[str, int] = {}     # port -> baud that last worked; kept until the app closes
+
 
 # --------------------------------------------------------------------------
 # Errors: each carries a short title and an actionable message
@@ -216,16 +218,17 @@ class SiKRadio:
                 return True
         return False
 
-    def connect(self, bauds: Iterable[int] = BAUDS) -> int:
-        bauds = list(dict.fromkeys(bauds))
-        for baud in bauds:
+    def connect(self) -> int:
+        """Try the baud rate that last worked on this port, then all the others."""
+        known = [_port_baud[self.port]] if self.port in _port_baud else []
+        for baud in dict.fromkeys(known + BAUDS):
             if self.ser is None:
                 self.ser = open_serial(self.port, baud)
             else:
                 self.ser.baudrate = baud
             self.log(f"{self.port}: trying {baud} baud ...")
             if self._enter_command_mode():
-                self.baud = baud
+                self.baud = _port_baud[self.port] = baud
                 self.log(f"connected at {baud} baud")
                 return baud
         self.close()
@@ -275,8 +278,14 @@ class SiKRadio:
     def save_and_reboot(self):
         self.log("saving (AT&W) and rebooting (ATZ)")
         self.command("AT&W", expect_ok=True)
+        self.reboot()
+
+    def reboot(self):
         self.command("ATZ", timeout=0.5)
         self.in_cmd = False
+        speed = self.params.get("S1")       # the radio comes back at its saved serial speed
+        if speed and speed.value in SERIAL_SPEED_CODES:
+            _port_baud[self.port] = SERIAL_SPEED_CODES[speed.value]
 
     def exit_command_mode(self):
         if self.in_cmd:
@@ -379,17 +388,16 @@ def pair(port_a: str, port_b: str, extra: Iterable[str], log: LogFn, settle: flo
     if changes:
         log(f"waiting {settle:.0f} s for B to reboot ...")
         time.sleep(settle)
-    return check_link(port_a, regs, log, first_baud=a.baud)
+    return check_link(port_a, regs, log)
 
 
 def check_link(port_a: str, regs: Iterable[str], log: LogFn, attempts: int = 5,
-               delay: float = 3.0, first_baud: int | None = None):
+               delay: float = 3.0):
     """Ask radio A for the remote radio's settings over the air (RTI5) and compare."""
     regs = list(regs)
     log(f"Checking link through {port_a} ...")
-    bauds = ([first_baud] if first_baud else []) + BAUDS
     with SiKRadio(port_a, "A", log) as a:
-        a.connect(bauds)
+        a.connect()
         a.read_info()
         rver, remote = a.query_remote(attempts, delay)
         log("A vs remote:\n" + format_table({k: a.params[k] for k in regs if k in a.params},
@@ -451,8 +459,7 @@ def copy_to_remote(port_a: str, local_changes: dict[str, int], extra: Iterable[s
             log("[remote] rebooting (RTZ)")
             a.command("RTZ", timeout=1.0)
         a.log("rebooting (ATZ)")
-        a.command("ATZ", timeout=0.5)
-        a.in_cmd = False
+        a.reboot()
 
     log(f"waiting {settle:.0f} s for both radios to reboot and find each other ...")
     time.sleep(settle)
